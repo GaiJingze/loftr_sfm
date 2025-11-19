@@ -76,8 +76,18 @@ class LoFTRMatcher:
             self.scale_factor = 1.0
             
         # Convert to tensor and normalize
+        # K.image_to_tensor adds batch dimension, we need [C, H, W]
         img_tensor = K.image_to_tensor(img, keepdim=False).float() / 255.0
         img_tensor = K.color.rgb_to_grayscale(img_tensor)
+        
+        # Ensure correct shape: should be [1, H, W] without batch dimension
+        # Remove any extra dimensions and keep only [C, H, W]
+        if img_tensor.dim() == 4:  # [B, C, H, W]
+            img_tensor = img_tensor.squeeze(0)  # Remove batch -> [C, H, W]
+        if img_tensor.dim() == 3 and img_tensor.shape[0] == 1:  # [1, H, W] - correct
+            pass
+        elif img_tensor.dim() == 2:  # [H, W]
+            img_tensor = img_tensor.unsqueeze(0)  # Add channel -> [1, H, W]
         
         return img_tensor.to(self.device)
     

@@ -1,23 +1,32 @@
-# Core dependencies for LoFTR-based SfM pipeline
+# Core dependencies for LoFTR-based Structure from Motion Pipeline
+# Tested and verified on Python 3.11.8 with CUDA 12.1
 
-# Deep Learning
-torch>=1.12.0
-torchvision>=0.13.0
+# Numerical computing (must be <2.0 for PyTorch 2.2.1 compatibility)
+numpy>=1.21.0,<2.0
+
+# Computer vision (4.10.x compatible with numpy 1.x)
+opencv-python==4.10.0.84
+
+# Deep learning framework with CUDA support
+torch==2.2.1
+torchvision==0.17.1
+
+# Kornia - Computer vision library with LoFTR
 kornia>=0.6.8
 
-# Computer Vision
-opencv-python>=4.6.0
-opencv-contrib-python>=4.6.0
+# Visualization
+matplotlib>=3.3.0
 
-# Numerical Computing
-numpy>=1.21.0
+# Progress bars
+tqdm>=4.62.0
+
+# Optimization (for Bundle Adjustment)
 scipy>=1.7.0
 
-# Visualization
-matplotlib>=3.5.0
-plotly>=5.10.0
-open3d>=0.16.0
+# Installation instructions:
+# For CUDA 12.1 support (recommended for GPU acceleration):
+# pip install torch==2.2.1 torchvision==0.17.1 --index-url https://download.pytorch.org/whl/cu121
+#
+# Then install remaining packages:
+# pip install -r requirements.txt
 
-# Utilities
-Pillow>=9.0.0
-tqdm>=4.64.0
