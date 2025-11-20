@@ -9,23 +9,33 @@ from pathlib import Path
 import json
 import time
 from sfm_pipeline import LoFTRSfMPipeline
+from logger_util import PipelineLogger
 
 
-def load_camera_intrinsics(calib_path: Path = None) -> np.ndarray:
+def load_camera_intrinsics(calib_path: Path = None, logger=None) -> np.ndarray:
     """Load camera intrinsic matrix"""
     if calib_path and calib_path.exists():
         # Load from calibration file
         data = np.load(calib_path)
         K = data['K'] if 'K' in data else data['mtx']
-        print(f"[Calibration] Loaded intrinsics from {calib_path}")
+        if logger:
+            logger.log(f"[Calibration] Loaded intrinsics from {calib_path}")
+        else:
+            print(f"[Calibration] Loaded intrinsics from {calib_path}")
     else:
         # Use default iPhone 12 intrinsics as in your project
         K = np.array([[3183.592270336112,     0.0,              1911.3122172243477],
                       [   0.0,              3183.8330165146126, 1100.814254448177],
                       [   0.0,                 0.0,                 1.0]], dtype=np.float64)
-        print("[Calibration] Using default iPhone 12 intrinsics")
+        if logger:
+            logger.log("[Calibration] Using default iPhone 12 intrinsics")
+        else:
+            print("[Calibration] Using default iPhone 12 intrinsics")
     
-    print(f"K = \n{K}")
+    if logger:
+        logger.log(f"K = \n{K}")
+    else:
+        print(f"K = \n{K}")
     return K
 
 
@@ -291,43 +301,87 @@ def run_reconstruction(args):
     output_dir = Path(args.output_dir) / f"loftr_sfm_{args.scene}_{timestamp}"
     output_dir.mkdir(parents=True, exist_ok=True)
     
-    # Save configuration
+    # Initialize logger (all output goes to log file, only key events to console)
+    log_file = output_dir / 'pipeline.log'
+    logger = PipelineLogger(log_file, verbose_console=False)
+    logger.log(f"Starting reconstruction for scene: {args.scene}")
+    logger.log(f"Output directory: {output_dir}")
+    
+    # Load camera intrinsics
+    K = load_camera_intrinsics(args.calib_path, logger)
+    
+    # Load pipeline config if provided
+    pipeline_config = None
+    from quality_config import PipelineConfig
+    from dataclasses import asdict
+    
+    if args.config:
+        # User specified config via --config
+        config_path = Path(args.config)
+        if config_path.exists():
+            logger.log(f"[Config] Loading pipeline configuration from {config_path}")
+            pipeline_config = PipelineConfig.load_from_json(str(config_path))
+        else:
+            logger.warning(f"Config file not found: {config_path}, using default config", to_console=True)
+            pipeline_config = None
+    else:
+        # Try default config location
+        default_config = Path(__file__).parent / 'config.json'
+        if default_config.exists():
+            logger.log(f"[Config] Loading default pipeline configuration from {default_config}")
+            pipeline_config = PipelineConfig.load_from_json(str(default_config))
+        else:
+            logger.log("[Config] No configuration file found, using built-in defaults")
+    
+    # Use default config if none was loaded
+    if pipeline_config is None:
+        pipeline_config = PipelineConfig.default()
+    
+    # Save complete configuration (including pipeline config and run parameters)
     config = {
+        # Run parameters
         'scene': args.scene,
         'image_dir': str(args.image_dir),
         'model_type': args.model_type,
         'match_threshold': args.match_threshold,
         'resize': args.resize,
         'ba_frequency': args.ba_frequency,
-        'timestamp': timestamp
+        'timestamp': timestamp,
+        # Pipeline configuration (complete)
+        'quality': asdict(pipeline_config.quality),
+        'point_limits': asdict(pipeline_config.point_limits),
+        'cleanup': asdict(pipeline_config.cleanup),
+        'use_smart_selection': pipeline_config.use_smart_selection,
+        'use_match_confidence': pipeline_config.use_match_confidence,
+        'use_triangulation_angle_check': pipeline_config.use_triangulation_angle_check,
+        'verbose': pipeline_config.verbose
     }
     
     with open(output_dir / 'config.json', 'w') as f:
         json.dump(config, f, indent=2)
     
-    # Load camera intrinsics
-    K = load_camera_intrinsics(args.calib_path)
+    logger.log(f"[Config] Saved complete configuration to {output_dir / 'config.json'}")
     
-    # Load pipeline config if provided
-    pipeline_config = None
-    from quality_config import PipelineConfig
+    # Check if pre-computed matches exist
+    script_dir = Path(__file__).parent
+    loftr_matches_dir = script_dir / 'loftr_matches' / args.scene
+    matches_dict = None
     
-    if args.config:
-        # User specified config via --config
-        config_path = Path(args.config)
-        if config_path.exists():
-            print(f"[Config] Loading pipeline configuration from {config_path}")
-            pipeline_config = PipelineConfig.load_from_json(str(config_path))
+    if loftr_matches_dir.exists() and loftr_matches_dir.is_dir():
+        match_files = list(loftr_matches_dir.glob("*.npz"))
+        if len(match_files) > 0:
+            logger.log(f"\n[Matches] Found pre-computed matches in {loftr_matches_dir}")
+            logger.log(f"[Matches] Loading {len(match_files)} match files...")
+            matches_dict = load_matches_from_dir(loftr_matches_dir)
+            if matches_dict is None or len(matches_dict) == 0:
+                logger.warning("Failed to load matches, will run LoFTR matching instead", to_console=True)
+                matches_dict = None
+            else:
+                logger.log(f"[Matches] Successfully loaded {len(matches_dict)} match pairs")
         else:
-            print(f"[Warning] Config file not found: {config_path}, using default config")
+            logger.log(f"[Matches] No match files found in {loftr_matches_dir}, will run LoFTR matching")
     else:
-        # Try default config location
-        default_config = Path(__file__).parent / 'config.json'
-        if default_config.exists():
-            print(f"[Config] Loading default pipeline configuration from {default_config}")
-            pipeline_config = PipelineConfig.load_from_json(str(default_config))
-        else:
-            print(f"[Config] No configuration file found, using built-in defaults")
+        logger.log(f"[Matches] No pre-computed matches found for scene '{args.scene}', will run LoFTR matching")
     
     # Initialize pipeline
     pipeline = LoFTRSfMPipeline(
@@ -335,7 +389,8 @@ def run_reconstruction(args):
         output_dir=output_dir,
         loftr_model=args.model_type,
         match_threshold=args.match_threshold,
-        config=pipeline_config
+        config=pipeline_config,
+        logger=logger
     )
     
     # Run reconstruction
@@ -344,11 +399,13 @@ def run_reconstruction(args):
         image_dir=Path(args.image_dir),
         ba_frequency=args.ba_frequency,
         max_cameras=args.max_cameras,
-        skip_ba=args.skip_ba
+        skip_ba=args.skip_ba,
+        matches_dict=matches_dict
     )
     elapsed = time.time() - start_time
     
-    print(f"\n[Timing] Total reconstruction time: {elapsed:.2f}s")
+    logger.log(f"\n[Timing] Total reconstruction time: {elapsed:.2f}s", to_console=True)
+    logger.close()
     
 
 def main():

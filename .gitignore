@@ -1,3 +1,6 @@
 output/
+output_old/
+loftr_output/
 output_new/
+loftr_matches/
 __pycache__/

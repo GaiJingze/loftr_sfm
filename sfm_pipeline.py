@@ -23,6 +23,7 @@ from pose_estimation import PoseEstimator
 from triangulation_ba import Triangulator, BundleAdjustment, SfMDataExporter
 from quality_config import PipelineConfig, QualityThresholds, PointCountLimits, CleanupConfig
 from smart_point_selection import SmartPointSelector
+from logger_util import PipelineLogger
 
 
 class LoFTRSfMPipeline:
@@ -33,7 +34,8 @@ class LoFTRSfMPipeline:
     def __init__(self, K: np.ndarray, output_dir: Path, 
                  loftr_model: str = 'outdoor',
                  match_threshold: float = 0.2,
-                 config: Optional[PipelineConfig] = None):
+                 config: Optional[PipelineConfig] = None,
+                 logger: Optional[PipelineLogger] = None):
         """
         Initialize SfM pipeline
         
@@ -43,18 +45,20 @@ class LoFTRSfMPipeline:
             loftr_model: LoFTR model type ('outdoor' or 'indoor')
             match_threshold: Matching confidence threshold
             config: Pipeline configuration (uses default if None)
+            logger: Optional logger instance (if None, uses print)
         """
         self.K = K
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.logger = logger
         
         # Load or create configuration
         if config is None:
             self.config = PipelineConfig.default()
-            print("[Pipeline] Using default quality configuration")
+            self._log("[Pipeline] Using default quality configuration")
         else:
             self.config = config
-            print("[Pipeline] Using custom quality configuration")
+            self._log("[Pipeline] Using custom quality configuration")
         
         # Print configuration summary
         if self.config.verbose:
@@ -70,10 +74,10 @@ class LoFTRSfMPipeline:
         # Initialize smart point selector
         if self.config.use_smart_selection:
             self.smart_selector = SmartPointSelector(K)
-            print("[Pipeline] Smart point selection ENABLED")
+            self._log("[Pipeline] Smart point selection ENABLED")
         else:
             self.smart_selector = None
-            print("[Pipeline] Smart point selection DISABLED (using uniform sampling)")
+            self._log("[Pipeline] Smart point selection DISABLED (using uniform sampling)")
         
         # Storage for reconstruction
         self.cameras = {}
@@ -99,6 +103,14 @@ class LoFTRSfMPipeline:
             'points_removed_high_error': 0,
             'points_removed_total': 0
         }
+    
+    def _log(self, message: str, to_console: bool = False):
+        """Log message to file, optionally to console"""
+        if self.logger:
+            self.logger.log(message, to_console)
+        else:
+            if to_console:
+                print(message)
         
     def load_images(self, image_dir: Path, extensions: List[str] = None) -> List[Path]:
         """
@@ -119,7 +131,7 @@ class LoFTRSfMPipeline:
             image_paths.extend(sorted(image_dir.glob(f'*{ext}')))
         
         self.image_paths = image_paths
-        print(f"[Pipeline] Loaded {len(image_paths)} images from {image_dir}")
+        self._log(f"[Pipeline] Loaded {len(image_paths)} images from {image_dir}")
         
         return image_paths
     
@@ -135,7 +147,7 @@ class LoFTRSfMPipeline:
         Returns:
             Dictionary of matches
         """
-        print("\n[Pipeline] Starting feature matching...")
+        self._log("\n[Pipeline] Starting feature matching...")
         start_time = time.time()
         
         matches_dict = self.matcher.match_multiple(image_paths)
@@ -146,7 +158,7 @@ class LoFTRSfMPipeline:
         
         elapsed = time.time() - start_time
         n_pairs = len(image_paths) * (len(image_paths) - 1) // 2
-        print(f"[Pipeline] Matched {n_pairs} pairs in {elapsed:.2f}s")
+        self._log(f"[Pipeline] Matched {n_pairs} pairs in {elapsed:.2f}s")
         
         return matches_dict
     
@@ -173,7 +185,7 @@ class LoFTRSfMPipeline:
         
         # Pre-compute connectivity for each camera
         # Connectivity = total matches with all other cameras
-        print("[Pipeline] Computing camera connectivity...")
+        self._log("[Pipeline] Computing camera connectivity...")
         connectivity = {}
         for i in range(n_images):
             total_matches = 0
@@ -188,9 +200,9 @@ class LoFTRSfMPipeline:
         
         # Find top connected cameras
         sorted_cams = sorted(connectivity.items(), key=lambda x: x[1][0], reverse=True)
-        print(f"[Pipeline] Top 5 most connected cameras:")
+        self._log(f"[Pipeline] Top 5 most connected cameras:")
         for cam_id, (matches, conns) in sorted_cams[:5]:
-            print(f"  Camera {cam_id}: {matches} total matches, {conns} connections")
+            self._log(f"  Camera {cam_id}: {matches} total matches, {conns} connections")
         
         # Evaluate all pairs
         for i in range(n_images):
@@ -235,11 +247,11 @@ class LoFTRSfMPipeline:
             i, j = best_pair
             conn_i, n_conn_i = connectivity[i]
             conn_j, n_conn_j = connectivity[j]
-            print(f"[Pipeline] Best initial pair: {best_pair} "
+            self._log(f"[Pipeline] Best initial pair: {best_pair} "
                   f"({self.image_paths[i].name} - {self.image_paths[j].name})")
-            print(f"  Camera {i}: {conn_i} total matches, {n_conn_i} connections")
-            print(f"  Camera {j}: {conn_j} total matches, {n_conn_j} connections")
-            print(f"  Pair matches: {len(matches_dict[best_pair]['keypoints0'])}")
+            self._log(f"  Camera {i}: {conn_i} total matches, {n_conn_i} connections")
+            self._log(f"  Camera {j}: {conn_j} total matches, {n_conn_j} connections")
+            self._log(f"  Pair matches: {len(matches_dict[best_pair]['keypoints0'])}")
         
         return best_pair
     
@@ -262,7 +274,7 @@ class LoFTRSfMPipeline:
         pts2 = matches['keypoints1']
         confidence = matches['confidence']
         
-        print(f"\n[Pipeline] Initializing with {len(pts1)} matches")
+        self._log(f"\n[Pipeline] Initializing with {len(pts1)} matches")
         
         # Estimate relative pose
         pose_result = self.pose_estimator.estimate_relative_pose(
@@ -270,10 +282,10 @@ class LoFTRSfMPipeline:
         )
         
         if pose_result['num_inliers'] < 30:
-            print(f"[Pipeline] Too few inliers: {pose_result['num_inliers']}")
+            self._log(f"[Pipeline] Too few inliers: {pose_result['num_inliers']}")
             return False
         
-        print(f"[Pipeline] Found {pose_result['num_inliers']} inliers "
+        self._log(f"[Pipeline] Found {pose_result['num_inliers']} inliers "
               f"({pose_result['inlier_ratio']:.1%})")
         
         # Set up initial cameras
@@ -322,7 +334,7 @@ class LoFTRSfMPipeline:
                         valid_points.append(pt_3d)
                         point_id += 1
         
-        print(f"[Pipeline] Initialized with {len(valid_points)} 3D points")
+        self._log(f"[Pipeline] Initialized with {len(valid_points)} 3D points")
         
         return len(valid_points) > 50
     
@@ -465,10 +477,10 @@ class LoFTRSfMPipeline:
         pts_3d = np.array(best_correspondences[1], dtype=np.float32)
         point_ids = best_correspondences[2]
         
-        # Use tqdm.write for compatibility with progress bar
-        tqdm.write(f"[Pipeline] Adding camera {best_camera} "
-                   f"({self.image_paths[best_camera].name}) "
-                   f"with {len(pts_2d)} 2D-3D correspondences")
+        # Log camera addition (to console for progress tracking)
+        msg = f"[Pipeline] Adding camera {best_camera} ({self.image_paths[best_camera].name}) with {len(pts_2d)} 2D-3D correspondences"
+        self._log(msg, to_console=True)
+        tqdm.write(msg)
         
         # Solve PnP with RANSAC
         success, rvec, tvec, inliers = cv2.solvePnPRansac(
@@ -480,15 +492,18 @@ class LoFTRSfMPipeline:
         )
         
         if not success or inliers is None or len(inliers) < min_matches:
-            tqdm.write(f"[Pipeline] PnP failed for camera {best_camera}")
+            msg = f"[Pipeline] PnP failed for camera {best_camera}"
+            self._log(msg)
+            tqdm.write(msg)
             return None
         
         # Convert to rotation matrix
         R, _ = cv2.Rodrigues(rvec)
         t = tvec.reshape(3, 1)
         
-        tqdm.write(f"[Pipeline] PnP succeeded with {len(inliers)} inliers "
-                   f"({len(inliers)/len(pts_2d):.1%})")
+        msg = f"[Pipeline] PnP succeeded with {len(inliers)} inliers ({len(inliers)/len(pts_2d):.1%})"
+        self._log(msg)
+        tqdm.write(msg)
         
         # Add camera
         self.cameras[best_camera] = (R, t)
@@ -528,7 +543,7 @@ class LoFTRSfMPipeline:
         # === GLOBAL POINT COUNT CONTROL ===
         if current_points >= self.config.point_limits.max_total_points * self.config.point_limits.warning_threshold:
             if self.config.verbose:
-                tqdm.write(f"[Pipeline] ⚠️  Approaching point limit ({current_points}/{self.config.point_limits.max_total_points}), "
+                self._log(f"[Pipeline] ⚠️  Approaching point limit ({current_points}/{self.config.point_limits.max_total_points}), "
                           f"skipping triangulation")
             return
         
@@ -556,7 +571,7 @@ class LoFTRSfMPipeline:
             max_points_this_camera = max_points_per_pair * 5
         
         if self.config.verbose:
-            tqdm.write(f"[Pipeline] Triangulation stage: {stage}, max_points/pair: {max_points_per_pair}, "
+            self._log(f"[Pipeline] Triangulation stage: {stage}, max_points/pair: {max_points_per_pair}, "
                       f"max_points_this_camera: {max_points_this_camera}, current points: {current_points:,}")
         
         # OPTIMIZATION 1: Build spatial index for existing observations
@@ -586,7 +601,7 @@ class LoFTRSfMPipeline:
             # Check per-camera budget
             if new_points_count >= max_points_this_camera:
                 if self.config.verbose:
-                    tqdm.write(f"[Pipeline] Reached per-camera point budget ({new_points_count}/{max_points_this_camera}), "
+                    self._log(f"[Pipeline] Reached per-camera point budget ({new_points_count}/{max_points_this_camera}), "
                               f"stopping triangulation for camera {new_cam_idx}")
                 break
             
@@ -634,7 +649,7 @@ class LoFTRSfMPipeline:
                 # Handle empty selection (poor geometry)
                 if len(selected_indices) == 0:
                     if self.config.verbose:
-                        tqdm.write(f"[Pipeline] Camera pair ({new_cam_idx}, {other_cam}) has no valid points (poor geometry)")
+                        self._log(f"[Pipeline] Camera pair ({new_cam_idx}, {other_cam}) has no valid points (poor geometry)")
                     continue
                 
                 kpts_new = kpts_new[selected_indices]
@@ -680,7 +695,7 @@ class LoFTRSfMPipeline:
                 # Check global point limit
                 if len(self.points_3d) >= self.config.point_limits.max_total_points:
                     if self.config.verbose:
-                        tqdm.write(f"[Pipeline] Reached max_total_points limit ({self.config.point_limits.max_total_points})")
+                        self._log(f"[Pipeline] Reached max_total_points limit ({self.config.point_limits.max_total_points})")
                     return
                 
                 # Triangulate new point
@@ -702,7 +717,7 @@ class LoFTRSfMPipeline:
                     ]
                     new_points_count += 1
         
-        tqdm.write(f"[Pipeline] Triangulated {new_points_count} new points (total: {len(self.points_3d):,})")
+        self._log(f"[Pipeline] Triangulated {new_points_count} new points (total: {len(self.points_3d):,})")
     
     def validate_point(self, pt_3d: np.ndarray, cam1: int, cam2: int,
                       pt_2d_1: np.ndarray, pt_2d_2: np.ndarray,
@@ -897,60 +912,60 @@ class LoFTRSfMPipeline:
         
         # Print statistics
         if cleanup_cfg.print_cleanup_stats and removed_total > 0:
-            tqdm.write(f"\n[Cleanup #{self.cleanup_stats['total_cleanups']}] Removed {removed_total} points:")
-            tqdm.write(f"  - Short track (< {quality_cfg.min_track_length_cleanup} obs): {removed_short_track}")
-            tqdm.write(f"  - High error (> {quality_cfg.max_reprojection_error_cleanup_px} px): {removed_high_error}")
-            tqdm.write(f"  - Remaining points: {points_after:,}")
-            tqdm.write(f"  - Removal rate: {removed_total/points_before*100:.1f}%\n")
+            self._log(f"\n[Cleanup #{self.cleanup_stats['total_cleanups']}] Removed {removed_total} points:")
+            self._log(f"  - Short track (< {quality_cfg.min_track_length_cleanup} obs): {removed_short_track}")
+            self._log(f"  - High error (> {quality_cfg.max_reprojection_error_cleanup_px} px): {removed_high_error}")
+            self._log(f"  - Remaining points: {points_after:,}")
+            self._log(f"  - Removal rate: {removed_total/points_before*100:.1f}%\n")
     
     def print_quality_statistics(self):
         """Print quality statistics"""
-        print("\n" + "="*70)
-        print("Quality Statistics")
-        print("="*70)
+        self._log("\n" + "="*70)
+        self._log("Quality Statistics")
+        self._log("="*70)
         
         if self.metrics['triangulation_angles']:
             angles = np.array(self.metrics['triangulation_angles'])
-            print(f"\n📐 Triangulation Angles:")
-            print(f"  Mean:   {np.mean(angles):.2f}°")
-            print(f"  Median: {np.median(angles):.2f}°")
-            print(f"  Min:    {np.min(angles):.2f}°")
-            print(f"  Max:    {np.max(angles):.2f}°")
-            print(f"  >5°:    {np.sum(angles > 5)/len(angles)*100:.1f}%")
+            self._log(f"\n📐 Triangulation Angles:")
+            self._log(f"  Mean:   {np.mean(angles):.2f}°")
+            self._log(f"  Median: {np.median(angles):.2f}°")
+            self._log(f"  Min:    {np.min(angles):.2f}°")
+            self._log(f"  Max:    {np.max(angles):.2f}°")
+            self._log(f"  >5°:    {np.sum(angles > 5)/len(angles)*100:.1f}%")
         
         if self.metrics['match_confidences']:
             confs = np.array(self.metrics['match_confidences'])
-            print(f"\n🎯 Match Confidences:")
-            print(f"  Mean:   {np.mean(confs):.3f}")
-            print(f"  Median: {np.median(confs):.3f}")
-            print(f"  Min:    {np.min(confs):.3f}")
-            print(f"  >0.5:   {np.sum(confs > 0.5)/len(confs)*100:.1f}%")
+            self._log(f"\n🎯 Match Confidences:")
+            self._log(f"  Mean:   {np.mean(confs):.3f}")
+            self._log(f"  Median: {np.median(confs):.3f}")
+            self._log(f"  Min:    {np.min(confs):.3f}")
+            self._log(f"  >0.5:   {np.sum(confs > 0.5)/len(confs)*100:.1f}%")
         
         if self.metrics['reprojection_errors']:
             errors = np.array(self.metrics['reprojection_errors'])
-            print(f"\n📏 Reprojection Errors:")
-            print(f"  Mean:   {np.mean(errors):.3f} px")
-            print(f"  Median: {np.median(errors):.3f} px")
-            print(f"  Max:    {np.max(errors):.3f} px")
-            print(f"  <1.0px: {np.sum(errors < 1.0)/len(errors)*100:.1f}%")
+            self._log(f"\n📏 Reprojection Errors:")
+            self._log(f"  Mean:   {np.mean(errors):.3f} px")
+            self._log(f"  Median: {np.median(errors):.3f} px")
+            self._log(f"  Max:    {np.max(errors):.3f} px")
+            self._log(f"  <1.0px: {np.sum(errors < 1.0)/len(errors)*100:.1f}%")
         
         if self.observations:
             track_lengths = [len(obs) for obs in self.observations.values()]
-            print(f"\n🔗 Track Lengths:")
-            print(f"  Mean:   {np.mean(track_lengths):.2f}")
-            print(f"  Median: {np.median(track_lengths):.1f}")
-            print(f"  Max:    {np.max(track_lengths)}")
-            print(f"  ≥3:     {np.sum(np.array(track_lengths) >= 3)/len(track_lengths)*100:.1f}%")
+            self._log(f"\n🔗 Track Lengths:")
+            self._log(f"  Mean:   {np.mean(track_lengths):.2f}")
+            self._log(f"  Median: {np.median(track_lengths):.1f}")
+            self._log(f"  Max:    {np.max(track_lengths)}")
+            self._log(f"  ≥3:     {np.sum(np.array(track_lengths) >= 3)/len(track_lengths)*100:.1f}%")
         
-        print(f"\n🧹 Cleanup Statistics:")
-        print(f"  Total cleanups:       {self.cleanup_stats['total_cleanups']}")
-        print(f"  Short track removed:  {self.cleanup_stats['points_removed_short_track']}")
-        print(f"  High error removed:   {self.cleanup_stats['points_removed_high_error']}")
-        print(f"  Total removed:        {self.cleanup_stats['points_removed_total']}")
+        self._log(f"\n🧹 Cleanup Statistics:")
+        self._log(f"  Total cleanups:       {self.cleanup_stats['total_cleanups']}")
+        self._log(f"  Short track removed:  {self.cleanup_stats['points_removed_short_track']}")
+        self._log(f"  High error removed:   {self.cleanup_stats['points_removed_high_error']}")
+        self._log(f"  Total removed:        {self.cleanup_stats['points_removed_total']}")
         
-        print("="*70 + "\n")
+        self._log("="*70 + "\n")
     
-    def run(self, image_dir: Path, ba_frequency: int = 5, max_cameras: int = None, skip_ba: bool = False):
+    def run(self, image_dir: Path, ba_frequency: int = 5, max_cameras: int = None, skip_ba: bool = False, matches_dict: Dict = None):
         """
         Run complete incremental SfM pipeline
         
@@ -959,31 +974,36 @@ class LoFTRSfMPipeline:
             ba_frequency: Run BA every N images
             max_cameras: Maximum number of cameras to reconstruct (None = all)
             skip_ba: Skip bundle adjustment (faster but less accurate)
+            matches_dict: Optional pre-computed matches dictionary (if provided, skips LoFTR matching)
         """
-        print("\n" + "="*50)
-        print("Starting LoFTR-based Structure from Motion")
-        print("="*50)
+        self._log("\n" + "="*50)
+        self._log("Starting LoFTR-based Structure from Motion")
+        self._log("="*50)
         
         # Load images
         image_paths = self.load_images(image_dir)
         
         if len(image_paths) < 2:
-            print("[Pipeline] Need at least 2 images for reconstruction")
+            self._log("[Pipeline] Need at least 2 images for reconstruction", to_console=True)
             return
         
-        # Match all pairs
-        matches_dict = self.match_all_pairs(image_paths)
+        # Match all pairs (or use provided matches)
+        if matches_dict is not None:
+            self._log("\n[Pipeline] Using pre-computed matches (skipping LoFTR matching)")
+            self._log(f"[Pipeline] Loaded {len(matches_dict)} match pairs")
+        else:
+            matches_dict = self.match_all_pairs(image_paths)
         
         # Find best initial pair
         initial_pair = self.find_best_initial_pair(matches_dict)
         
         # Initialize reconstruction
         if not self.initialize_reconstruction(matches_dict, initial_pair):
-            print("[Pipeline] Failed to initialize reconstruction")
+            self._log("[Pipeline] Failed to initialize reconstruction", to_console=True)
             return
         
         # Incremental reconstruction: add cameras one by one
-        print("\n[Pipeline] Starting incremental reconstruction...")
+        self._log("\n[Pipeline] Starting incremental reconstruction...")
         
         if max_cameras is None:
             max_cameras = len(image_paths)
@@ -1029,39 +1049,40 @@ class LoFTRSfMPipeline:
             
             # Run bundle adjustment periodically
             if not skip_ba and cameras_added % ba_frequency == 0:
-                tqdm.write(f"[Pipeline-DEBUG] BA triggered at {cameras_added} cameras")
+                self._log(f"[Pipeline] BA triggered at {cameras_added} cameras")
                 pbar.set_description("Running BA")
-                tqdm.write("[Pipeline-DEBUG] Calling bundle_adjustment.optimize()...")
+                self._log("[Pipeline] Running bundle adjustment...")
                 self.cameras, self.points_3d = self.bundle_adjustment.optimize(
                     self.cameras, self.points_3d, self.observations,
                     fix_cameras=[initial_pair[0]]  # Fix first camera
                 )
-                tqdm.write("[Pipeline-DEBUG] BA optimize() returned")
-                tqdm.write(f"[Pipeline-DEBUG] After BA: {len(self.cameras)} cameras, {len(self.points_3d)} points")
+                msg = f"[Pipeline] BA completed: {len(self.cameras)} cameras, {len(self.points_3d)} points"
+                self._log(msg, to_console=True)
+                tqdm.write(msg)
                 pbar.set_description("Adding cameras")
-                
+        
                 # Cleanup after BA (more aggressive)
                 if cameras_added % (cleanup_freq * 2) == 0:
-                    tqdm.write("[Pipeline] Running post-BA cleanup...")
+                    self._log("[Pipeline] Running post-BA cleanup...")
                     self.cleanup_low_quality_points()
         
-        tqdm.write("[Pipeline-DEBUG] Closing main progress bar...")
+        self._log("[Pipeline] Closing main progress bar...")
         pbar.close()
-        tqdm.write("[Pipeline-DEBUG] Main progress bar closed")
         
         # Final bundle adjustment
         if not skip_ba and len(self.cameras) > 2:
-            tqdm.write("\n[Pipeline-DEBUG] Starting final bundle adjustment...")
-            print("\n[Pipeline] Running final bundle adjustment...")
+            self._log("\n[Pipeline] Starting final bundle adjustment...")
             self.cameras, self.points_3d = self.bundle_adjustment.optimize(
                 self.cameras, self.points_3d, self.observations,
                 fix_cameras=[initial_pair[0]]
             )
-            tqdm.write("[Pipeline-DEBUG] Final BA completed")
+            msg = f"[Pipeline] Final BA completed: {len(self.cameras)} cameras, {len(self.points_3d):,} points"
+            self._log(msg, to_console=True)
+            print(msg)
         
         # Final cleanup
         if self.config.cleanup.enable_short_track_removal or self.config.cleanup.enable_high_error_removal:
-            tqdm.write("\n[Pipeline] Running final cleanup...")
+            self._log("\n[Pipeline] Running final cleanup...")
             self.cleanup_low_quality_points()
         
         # Print quality statistics
@@ -1073,23 +1094,24 @@ class LoFTRSfMPipeline:
         self.config.save_to_json(str(config_path))
         
         # Save results
-        tqdm.write("[Pipeline-DEBUG] Saving results...")
+        self._log("[Pipeline] Saving results...")
         self.save_results()
-        tqdm.write("[Pipeline-DEBUG] Results saved")
         
-        print("\n" + "="*50)
-        print("Reconstruction completed!")
-        print(f"Reconstructed {len(self.cameras)}/{len(image_paths)} cameras and "
-              f"{len(self.points_3d):,} 3D points")
-        print(f"Quality: {np.mean(self.metrics['triangulation_angles']):.1f}° avg angle, "
-              f"{np.median(self.metrics['reprojection_errors']):.2f}px median error")
-        print("="*50)
+        # Final summary (to console)
+        summary = f"\n{'='*50}\nReconstruction completed!\n"
+        summary += f"Reconstructed {len(self.cameras)}/{len(image_paths)} cameras and {len(self.points_3d):,} 3D points\n"
+        if len(self.metrics['triangulation_angles']) > 0:
+            summary += f"Quality: {np.mean(self.metrics['triangulation_angles']):.1f}° avg angle, "
+            summary += f"{np.median(self.metrics['reprojection_errors']):.2f}px median error\n"
+        summary += "="*50
+        self._log(summary, to_console=True)
+        print(summary)
     
     def compute_metrics(self):
         """
         Compute reconstruction quality metrics
         """
-        print("\n[Pipeline] Computing reconstruction metrics...")
+        self._log("\n[Pipeline] Computing reconstruction metrics...")
         
         # 1. Compute reprojection errors
         errors = []
@@ -1119,9 +1141,9 @@ class LoFTRSfMPipeline:
             median_error = np.median(errors)
             max_error = np.max(errors)
             mean_error = np.mean(errors)
-            print(f"  Reprojection error - Median: {median_error:.3f} px, Max: {max_error:.3f} px, Mean: {mean_error:.3f} px")
+            self._log(f"  Reprojection error - Median: {median_error:.3f} px, Max: {max_error:.3f} px, Mean: {mean_error:.3f} px")
         else:
-            print("  ⚠️  No reprojection errors computed (no observations)")
+            self._log("  ⚠️  No reprojection errors computed (no observations)")
         
         # 2. Compute point cloud density
         if len(self.points_3d) > 0:
@@ -1135,9 +1157,9 @@ class LoFTRSfMPipeline:
             if volume > 0:
                 density = len(points) / volume
                 self.metrics['point_cloud_density'] = density
-                print(f"  Point cloud density: {density:.4f} points/unit volume")
+                self._log(f"  Point cloud density: {density:.4f} points/unit volume")
             else:
-                print("  ⚠️  Cannot compute density (zero volume)")
+                self._log("  ⚠️  Cannot compute density (zero volume)")
         
         # 3. Compute point distribution uniformity (using coefficient of variation)
         if len(self.points_3d) > 10:
@@ -1155,18 +1177,18 @@ class LoFTRSfMPipeline:
                 cv = np.std(non_empty_cells) / np.mean(non_empty_cells)
                 uniformity = 1.0 / (1.0 + cv)  # Normalize to [0, 1], higher is more uniform
                 self.metrics['point_distribution_uniformity'] = uniformity
-                print(f"  Point distribution uniformity: {uniformity:.4f}")
+                self._log(f"  Point distribution uniformity: {uniformity:.4f}")
             else:
-                print("  ⚠️  Cannot compute uniformity (too few cells)")
+                self._log("  ⚠️  Cannot compute uniformity (too few cells)")
         
         # 4. Compute observation density (average observations per point)
         if len(self.observations) > 0:
             obs_counts = [len(obs_list) for obs_list in self.observations.values()]
             avg_obs = np.mean(obs_counts)
             self.metrics['observation_density'] = avg_obs
-            print(f"  Observation density: {avg_obs:.2f} observations/point")
+            self._log(f"  Observation density: {avg_obs:.2f} observations/point")
         else:
-            print("  ⚠️  No observations to compute density")
+            self._log("  ⚠️  No observations to compute density")
         
         return self.metrics
     
@@ -1186,4 +1208,4 @@ class LoFTRSfMPipeline:
         ply_path = self.output_dir / 'point_cloud.ply'
         SfMDataExporter.save_to_ply(self.points_3d, ply_path)
         
-        print(f"[Pipeline] Results saved to {self.output_dir}")
+        self._log(f"[Pipeline] Results saved to {self.output_dir}")

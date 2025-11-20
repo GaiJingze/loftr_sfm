@@ -1,2 +1,0 @@
-python evaluate_sfm.py /hy-tmp/loftr_sfm/output/loftr_sfm_arch_resumed_20251113_215847
-python visualize_results.py /hy-tmp/loftr_sfm/output/loftr_sfm_arch_resumed_20251113_215847
